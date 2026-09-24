@@ -32,10 +32,45 @@ headerTankPressurant = "Nitrogen"
 headerTankVolume = 18 * ureg.Unit("liter")
 headerTankInitialPressure = 4500 * ureg.Unit("psi")
 headerTankInitialTemperature = ambientTemperature
-headerTankGamma = 1.4
-headerTankGasConstant = 297 * ureg.Unit("J/kg/K")
-headerTankPressurantChokedPressRatio = (2/(headerTankGamma+1))**( headerTankGamma/(headerTankGamma-1) )
-headerTankEntropy = PropsSI("Smass", "P", headerTankInitialPressure.to("pascal").magnitude, "T", headerTankInitialTemperature.to("kelvin").magnitude, headerTankPressurant) * ureg.Unit("J/kg/K")
+pressurantStandardDensity = PropsSI("D", "T", 294.261, "P", 101325, headerTankPressurant) * ureg.Unit("kg/m^3") # 70 degF, 14.7 psia
+pressurantSpecificGravity = PropsSI("M", headerTankPressurant) / PropsSI("M", "Air") # relative to air, for gas Cv sizing
+
+# CoolProp states, one per control volume. AbstractState updates are much faster than PropsSI string lookups,
+# and each update gives every property of that state at once.
+# The orifice uses bicubic tables (~300x faster for the P,S lookups it does many of per time step); tabular backends
+# don't support the density based inputs the tanks need, so those use the full equation of state.
+# The tables are built on the first run (a few seconds) and cached in ~/.CoolProp.
+coolPropBackend = "HEOS"
+orificeBackend = "BICUBIC&HEOS"
+headerTankState = CoolProp.AbstractState(coolPropBackend, headerTankPressurant)
+runTankUllageState = CoolProp.AbstractState(coolPropBackend, headerTankPressurant)
+orificeState = CoolProp.AbstractState(orificeBackend, headerTankPressurant)
+
+# Real gas isentropic orifice flow from a stagnation state (p0, T0) to a back pressure, SI units in and out.
+# The flow chokes at the throat pressure where the isentropic velocity sqrt(2*(h0-h)) reaches the local speed of
+# sound (the max of the mass flux rho*sqrt(2*(h0-h))), found here by secant iteration from the ideal gas ratio.
+# If the back pressure is above the throat pressure the flow is subsonic and the flux is evaluated at pBack.
+def orificeMassFlux(p0, T0, pBack):
+    orificeState.update(CoolProp.PT_INPUTS, p0, T0)
+    s0 = orificeState.smass()
+    h0 = orificeState.hmass()
+
+    def machResidual(p):
+        orificeState.update(CoolProp.PSmass_INPUTS, p, s0)
+        return 2*(h0 - orificeState.hmass()) - orificeState.speed_sound()**2
+
+    p_a, p_b = 0.52*p0, 0.54*p0
+    r_a, r_b = machResidual(p_a), machResidual(p_b)
+    for i in range(20):
+        if abs(p_b - p_a) < 1e-7*p0 or r_b == r_a:
+            break
+        p_a, p_b, r_a = p_b, p_b - r_b*(p_b - p_a)/(r_b - r_a), r_b
+        r_b = machResidual(p_b)
+
+    # orificeState is at the throat pressure p_b here, move it to the back pressure if the flow is subsonic
+    if pBack > p_b:
+        orificeState.update(CoolProp.PSmass_INPUTS, pBack, s0)
+    return orificeState.rhomass() * math.sqrt(max(2*(h0 - orificeState.hmass()), 0))
 
 # Run Tank Properties
 runTankEmptyVolume = 70 * ureg.Unit("liter")
@@ -48,7 +83,7 @@ runTankHeaderInletArea = math.pi/4 * runTankHeaderInletDiameter**2
 # Combustion Properties
 chamberTemperature = 2443 * ureg.Unit("K")
 chamberGamma = 1.2330
-chamberGasConstant = (8134/18.009) * ureg.Unit("J/kg/K")
+chamberGasConstant = (8314/18.009) * ureg.Unit("J/kg/K")
 chamberInitialPressure = 500 * ureg.Unit("psi")
 chamberVolume = 140 * ureg.Unit("in^3")
 
@@ -60,115 +95,137 @@ nozzleExitArea = math.pi/4 * nozzleExitDiameter**2
 nozzleExitMach = 3.05
 
 # Simulation Properties
-runTime = 15 * ureg.second 
+runTime = 15 * ureg.second
 dt = 0.001 * ureg.second
 numSamples = math.ceil(runTime/dt)
-timespan = numpy.linspace(0,runTime,numSamples)
 
-# Tracked Variables in Simulation
-bangValveStatus = numpy.zeros(numSamples, pint.Quantity)
+# Constant rocket properties
+T0Te = 1+(chamberGamma-1)/2*nozzleExitMach**(2)
+P0Pe = ( T0Te )**( chamberGamma/(chamberGamma-1) )
+exitVelocity = ( 2*chamberGamma*chamberGasConstant*chamberTemperature/(chamberGamma-1) * ( 1 - (1/P0Pe)**( (chamberGamma-1) / chamberGamma ) ) ) ** (0.5)
+chamberChokedMassFlux = (chamberGamma / (chamberGasConstant*chamberTemperature))**(0.5) * ((chamberGamma+1)/2) ** ( -(chamberGamma+1)/(2*(chamberGamma-1)) )
+ambientPressure = 101325 * ureg.pascal
 
-runTankUllageVolume = numpy.zeros(numSamples, pint.Quantity) * ureg.liter
-runTankUllageTemperature = numpy.zeros(numSamples, pint.Quantity) * ureg.kelvin
-runTankUllagePressure = numpy.zeros(numSamples, pint.Quantity) * ureg.pascal
-runTankUllageMass = numpy.zeros(numSamples, pint.Quantity) * ureg.Unit("kg")
-runTankLiquidMassFlow = numpy.zeros(numSamples, pint.Quantity) * ureg.Unit("kg/s")
+# The simulation loop runs on plain SI floats, pint is too slow to use every time step. Units are put back on for plotting.
+bang_lowPressure = bang_lowPressure.to("pascal").magnitude
+bang_highPressure = bang_highPressure.to("pascal").magnitude
+headerTankVolume = headerTankVolume.to("m^3").magnitude
+pressurantStandardDensity = pressurantStandardDensity.to("kg/m^3").magnitude
+runTankLiquidDensity = runTankLiquidDensity.to("kg/m^3").magnitude
+runTankLiquidCDA = runTankLiquidCDA.to("m^2").magnitude
+runTankHeaderInletArea = runTankHeaderInletArea.to("m^2").magnitude
+chamberTemperature = chamberTemperature.to("K").magnitude
+chamberGasConstant = chamberGasConstant.to("J/kg/K").magnitude
+chamberVolume = chamberVolume.to("m^3").magnitude
+nozzleThroatArea = nozzleThroatArea.to("m^2").magnitude
+nozzleExitArea = nozzleExitArea.to("m^2").magnitude
+exitVelocity = exitVelocity.to("m/s").magnitude
+chamberChokedMassFlux = chamberChokedMassFlux.to("s/m").magnitude
+ambientPressure = ambientPressure.to("pascal").magnitude
+dt = dt.to("s").magnitude
+timespan = numpy.linspace(0,runTime.to("s").magnitude,numSamples)
 
-headerTankPressure = numpy.zeros(numSamples, pint.Quantity) * ureg.pascal
-headerTankTemperature = numpy.zeros(numSamples, pint.Quantity) * ureg.Unit("kelvin")
-headerTankMass = numpy.zeros(numSamples, pint.Quantity) * ureg.Unit("kg")
-headerTankUllageMassFlow = numpy.zeros(numSamples, pint.Quantity) * ureg.Unit("kg/s")
-headerTankUllageCv = numpy.zeros(numSamples, pint.Quantity) * ureg.Unit("")
+# Cv sizing equation unit conversions
+psiPerPascal = (1*ureg.pascal).to("psi").magnitude
+degRPerKelvin = (1*ureg.kelvin).to("degR").magnitude
+cubicFeetPerHourPerCubicMeterPerSecond = (1*ureg.Unit("m^3/s")).to("cubic feet per hour").magnitude
 
-chamberPressure = numpy.zeros(numSamples, pint.Quantity) * ureg.pascal
-chamberMass = numpy.zeros(numSamples, pint.Quantity) * ureg.Unit("kg")
-chamberMassFlow = numpy.zeros(numSamples, pint.Quantity) * ureg.Unit("kg/s")
-chamberThrust = numpy.zeros(numSamples, pint.Quantity) * ureg.Unit("N")
+# Tracked Variables in Simulation (SI)
+bangValveStatus = numpy.zeros(numSamples)
+
+runTankUllageVolume = numpy.zeros(numSamples)
+runTankUllageTemperature = numpy.zeros(numSamples)
+runTankUllagePressure = numpy.zeros(numSamples)
+runTankUllageMass = numpy.zeros(numSamples)
+runTankLiquidMassFlow = numpy.zeros(numSamples)
+
+headerTankPressure = numpy.zeros(numSamples)
+headerTankTemperature = numpy.zeros(numSamples)
+headerTankMass = numpy.zeros(numSamples)
+headerTankUllageMassFlow = numpy.zeros(numSamples)
+headerTankUllageCv = numpy.zeros(numSamples)
+
+chamberPressure = numpy.zeros(numSamples)
+chamberMass = numpy.zeros(numSamples)
+chamberMassFlow = numpy.zeros(numSamples)
+chamberThrust = numpy.zeros(numSamples)
 
 # Initial Conditions
 bangValveStatus[0] = 0
 
-runTankUllageVolume[0] = runTankEmptyVolume - runTankLiquidStartingVolume
-runTankUllageTemperature[0] = ambientTemperature
-runTankUllagePressure[0] = bang_targetPressure
-runTankUllageMass[0] = runTankUllageVolume[0] * PropsSI("D", "T", runTankUllageTemperature[0].to("kelvin").magnitude, "P", runTankUllagePressure[0].to("pascal").magnitude, headerTankPressurant) * ureg.Unit("kg/m**3")
+runTankUllageVolume[0] = (runTankEmptyVolume - runTankLiquidStartingVolume).to("m^3").magnitude
+runTankUllageState.update(CoolProp.PT_INPUTS, bang_targetPressure.to("pascal").magnitude, ambientTemperature.to("kelvin").magnitude)
+runTankUllageTemperature[0] = runTankUllageState.T()
+runTankUllagePressure[0] = runTankUllageState.p()
+runTankUllageMass[0] = runTankUllageVolume[0] * runTankUllageState.rhomass()
 
-headerTankPressure[0] = headerTankInitialPressure
-headerTankTemperature[0] = ambientTemperature
-headerTankMass[0] = headerTankVolume * PropsSI("D", "T", headerTankTemperature[0].to("kelvin").magnitude, "P", headerTankPressure[0].to("pascal").magnitude, headerTankPressurant) * ureg.Unit("kg/m**3")
+headerTankState.update(CoolProp.PT_INPUTS, headerTankInitialPressure.to("pascal").magnitude, headerTankInitialTemperature.to("kelvin").magnitude)
+headerTankPressure[0] = headerTankState.p()
+headerTankTemperature[0] = headerTankState.T()
+headerTankMass[0] = headerTankVolume * headerTankState.rhomass()
 
-chamberPressure[0] = 14.7 * ureg.Unit("psi")
-chamberMass[0] = (chamberPressure[0].to("pascal")/chamberGasConstant/chamberTemperature*chamberVolume.to("m^3")).to("kg")
+chamberPressure[0] = (14.7 * ureg.Unit("psi")).to("pascal").magnitude
+chamberMass[0] = chamberPressure[0]/chamberGasConstant/chamberTemperature*chamberVolume
 
 actuationFrequency = 500 * ureg.Unit("Hz")
 actuationPeriod = 1.0/actuationFrequency
-lastActuationTime = -500 * ureg.Unit("s")
+lastActuationTime = -500 # s
 for k in range(0,len(timespan)-1):
     curTime = timespan[k]
-    
+
     if k % 100 == 0:
-        print(curTime)
+        print(f"{curTime:.1f} s")
 
     # Current Properties
     bang = bangValveStatus[k]
 
-    # Calculate mass flow rate from header tank to run tank
-    headerTankUllageMassFlow[k] = 0 * ureg.Unit("kg/s")
+    # Calculate mass flow rate from header tank to run tank (negative when the run tank backflows into the header tank)
+    headerTankUllageMassFlow[k] = 0
     if bang:
-        pressRatio = runTankUllagePressure[k]/headerTankPressure[k]
         flowReversed = 1
-        if (pressRatio > 1):
+        upstreamPressure = headerTankPressure[k]
+        upstreamTemperature = headerTankTemperature[k]
+        downstreamPressure = runTankUllagePressure[k]
+        if runTankUllagePressure[k] > headerTankPressure[k]:
             flowReversed = -1
-            pressRatio = 1/pressRatio
+            upstreamPressure = runTankUllagePressure[k]
+            upstreamTemperature = runTankUllageTemperature[k]
+            downstreamPressure = headerTankPressure[k]
 
-        # https://www.fnw.com/FNWValve/assets/images/PDFs/FNW/tech_AboutCv.pdf
-        if pressRatio < headerTankPressurantChokedPressRatio:
-            # sonic
-            headerTankUllageMassFlow[k] = runTankHeaderInletArea * headerTankPressure[k] * (headerTankGamma / headerTankGasConstant / headerTankTemperature[k])**(0.5) * ( (headerTankGamma+1)/2 ) ** ( -(headerTankGamma+1) / (2*(headerTankGamma-1)) )
-            headerTankUllageMassFlow[k] = flowReversed*headerTankUllageMassFlow[k].to("kg/s")
-        else:
-            # subsonic
-            Mach = ((pressRatio**( -(headerTankGamma-1)/headerTankGamma ) - 1)*2/(headerTankGamma-1))**(0.5)
-            mdot = flowReversed*runTankHeaderInletArea.to("m**2") * headerTankPressure[k].to("pascal") * (headerTankGamma / headerTankGasConstant.to("J/kg/K") / headerTankTemperature[k].to("kelvin"))**0.5 * Mach * (1 + ((headerTankGamma-1)/2)*Mach**2)**( -(headerTankGamma+1)/(2*headerTankGamma-2) )
-            headerTankUllageMassFlow[k] = mdot.to("kg/s")
+        headerTankUllageMassFlow[k] = flowReversed * runTankHeaderInletArea * orificeMassFlux(upstreamPressure, upstreamTemperature, downstreamPressure)
 
-        # calculate cv, need flow properties through pipe from header tank to prop tank
-        rho = ( 1 + (headerTankGamma-1)/2 )**( -1/(headerTankGamma-1) ) * headerTankMass[k]/headerTankVolume
-        P = ( 1 + (headerTankGamma-1)/2 )**( -headerTankGamma/(headerTankGamma-1) ) * headerTankPressure[k]
-        T = ( 1 + (headerTankGamma-1)/2 )**( -1 ) * headerTankTemperature[k]
-        Q = headerTankUllageMassFlow[k]/rho
-        G = rho.to("kg/m^3")/(1000*ureg.Unit("kg/m^3"))
-        Zref = PropsSI("Z", "T", 294.261, "P", 101325, headerTankPressurant)
-        Z = PropsSI("Z", "T", T.to("K").magnitude, "P", P.to("pascal").magnitude, headerTankPressurant)
-        Q_standard = Q.to("cubic feet per hour") * P.to("psi")/14.7 * 529.67*ureg.Unit("degR")/T.to("degR") * Z/Zref
-        #print(rho.to("kg/m^3"))
-        #print(T)
-        #print(Q_standard)
-        #print(G.magnitude)
-        #print(headerTankPressure[k].to("psi"))
-        headerTankUllageCv[k] = Q_standard.magnitude * ( G.magnitude*T.to("degR").magnitude )**0.5 / 816 / headerTankPressure[k].to("psi").magnitude
+        # Cv needed to pass this flow. Gas sizing equations, Q in SCFH, P in psia, T1 in degR, G relative to air:
+        #   critical (P2 < P1/2): Q = 816 Cv P1 / sqrt(G T1)
+        #   subcritical:          Q = 963 Cv sqrt(dP (P1 + P2)) / sqrt(G T1)
+        Q_standard = abs(headerTankUllageMassFlow[k]) / pressurantStandardDensity * cubicFeetPerHourPerCubicMeterPerSecond
+        P1 = upstreamPressure * psiPerPascal
+        P2 = downstreamPressure * psiPerPascal
+        T1 = upstreamTemperature * degRPerKelvin
+        if P2 < P1/2:
+            headerTankUllageCv[k] = Q_standard * (pressurantSpecificGravity*T1)**0.5 / (816*P1)
+        elif P1 > P2:
+            headerTankUllageCv[k] = Q_standard * (pressurantSpecificGravity*T1)**0.5 / (963*((P1 - P2)*(P1 + P2))**0.5)
 
     # Calculate mass flow rate of exhaust out of rocket engine for this time step
-    chamberPressure[k] = (chamberMass[k]/chamberVolume).to("kg/m^3")*chamberGasConstant*chamberTemperature
-    chamberMassFlow[k] = chamberPressure[k]*nozzleThroatArea * (chamberGamma / (chamberGasConstant*chamberTemperature))**(0.5) * ((chamberGamma+1)/2) ** ( -(chamberGamma+1)/(2*(chamberGamma-1)) )
+    chamberPressure[k] = chamberMass[k]/chamberVolume*chamberGasConstant*chamberTemperature
+    chamberMassFlow[k] = chamberPressure[k]*nozzleThroatArea*chamberChokedMassFlux
 
     # Calculate rocket properties at current timestep
-    T0Te = 1+(chamberGamma-1)/2*nozzleExitMach**(2)
-    P0Pe = ( T0Te )**( chamberGamma/(chamberGamma-1) )
-    exitVelocity = ( 2*chamberGamma*chamberGasConstant*chamberTemperature/(chamberGamma-1) * ( 1 - (1/P0Pe)**( (chamberGamma-1) / chamberGamma ) ) ) ** (0.5)
-    chamberThrust[k] = chamberMassFlow[k] * exitVelocity + (chamberPressure[k]/P0Pe - (10325 * ureg.pascal))*nozzleExitArea
-    
+    chamberThrust[k] = chamberMassFlow[k] * exitVelocity + (chamberPressure[k]/P0Pe - ambientPressure)*nozzleExitArea
+
     # Calculate mass flow rate of liquid out of run tank for this time step
     liquidDiffPressure = runTankUllagePressure[k] - chamberPressure[k]
-    runTankLiquidMassFlow[k] = 0 * ureg.Unit("kg/s")
+    runTankLiquidMassFlow[k] = 0
     if liquidDiffPressure > 0: # if negative pressure just assume nothing happens
-        runTankLiquidMassFlow[k] = (runTankLiquidCDA * (2*liquidDiffPressure*runTankLiquidDensity)**(0.5)).to("kg/s")
+        runTankLiquidMassFlow[k] = runTankLiquidCDA * (2*liquidDiffPressure*runTankLiquidDensity)**(0.5)
 
     # Update the next time step properties
     #  - remove mass from header tank (-ullageMassFlow*dt)
     #  - add mass to ullage of run tank (+ullageMassFlow*dt)
     #  - increase volume of ullage by amount of volume of liquid removed (liquidMassFlow/rho*dt)
-    #  - lookup pressure and temperature from coolprop using constant Enthalpy process with new density of each control volume
+    #  - update each control volume's coolprop state with its new density:
+    #      a control volume losing gas (or closed) expands/compresses isentropically,
+    #      a control volume gaining gas takes on the upstream flow enthalpy, less the P dV work the ullage does on the liquid
     HT_dm = -headerTankUllageMassFlow[k]*dt
     RTU_dm = headerTankUllageMassFlow[k]*dt
     RKT_dm = (runTankLiquidMassFlow[k] - chamberMassFlow[k])*dt
@@ -178,22 +235,34 @@ for k in range(0,len(timespan)-1):
     runTankUllageVolume[k+1] = runTankUllageVolume[k] + runTankLiquidMassFlow[k]/runTankLiquidDensity*dt
     chamberMass[k+1] = chamberMass[k] + RKT_dm
 
-    if bang:
-        # Bang valve is open, flow work from header tank supply is added to internal energy of gas in ullage
-        RTU_InternalEnergy_k = PropsSI("Umass", "P", runTankUllagePressure[k].to("pascal").magnitude, "D", (runTankUllageMass[k]/runTankUllageVolume[k]).to("kg/m**3").magnitude, headerTankPressurant) * ureg.Unit("J/kg")
-        HT_FlowEnthalpy_k = PropsSI("Hmass", "P", headerTankPressure[k].to("pascal").magnitude, "T", headerTankTemperature[k].to("kelvin").magnitude, headerTankPressurant) * ureg.Unit("J/kg")
-        u_f = (HT_FlowEnthalpy_k*abs(HT_dm) + RTU_InternalEnergy_k*runTankUllageMass[k])/runTankUllageMass[k+1]
-        runTankUllageTemperature[k+1] = PropsSI("T", "Umass", u_f.to("J/kg").magnitude, "D", (runTankUllageMass[k+1]/runTankUllageVolume[k+1]).to("kg/m**3").magnitude, headerTankPressurant) * ureg.Unit("kelvin")
-        runTankUllagePressure[k+1] = PropsSI("P", "Umass", u_f.to("J/kg").magnitude, "D", (runTankUllageMass[k+1]/runTankUllageVolume[k+1]).to("kg/m**3").magnitude, headerTankPressurant) * ureg.Unit("pascal")
-    else:
-        # Bang valve is closed, constant entropy expansion/compression
-        RTU_Entropy_k = PropsSI("Smass", "P", runTankUllagePressure[k].to("pascal").magnitude, "T", runTankUllageTemperature[k].to("kelvin").magnitude, headerTankPressurant) * ureg.Unit("J/kg/K")
-        runTankUllageTemperature[k+1] = PropsSI("T", "Smass", RTU_Entropy_k.to("J/kg/K").magnitude, "D", (runTankUllageMass[k+1]/runTankUllageVolume[k+1]).to("kg/m**3").magnitude, headerTankPressurant) * ureg.Unit("kelvin")
-        runTankUllagePressure[k+1] = PropsSI("P", "Smass", RTU_Entropy_k.to("J/kg/K").magnitude, "D", (runTankUllageMass[k+1]/runTankUllageVolume[k+1]).to("kg/m**3").magnitude, headerTankPressurant) * ureg.Unit("pascal")
+    # Properties at this time step, read before either state is moved to the next time step
+    HT_Enthalpy_k = headerTankState.hmass()
+    HT_InternalEnergy_k = headerTankState.umass()
+    HT_Entropy_k = headerTankState.smass()
+    RTU_Enthalpy_k = runTankUllageState.hmass()
+    RTU_InternalEnergy_k = runTankUllageState.umass()
+    RTU_Entropy_k = runTankUllageState.smass()
 
-    # constant entropy process
-    headerTankTemperature[k+1] = PropsSI("T", "Smass", headerTankEntropy.to("J/kg/K").magnitude, "D", (headerTankMass[k+1]/headerTankVolume).to("kg/m**3").magnitude, headerTankPressurant) * ureg.Unit("kelvin")
-    headerTankPressure[k+1] = PropsSI("P", "Smass", headerTankEntropy.to("J/kg/K").magnitude, "D", (headerTankMass[k+1]/headerTankVolume).to("kg/m**3").magnitude, headerTankPressurant) * ureg.Unit("pascal")
+    if headerTankUllageMassFlow[k] > 0:
+        # Ullage gaining gas from header tank: m2 u2 = m1 u1 + h_in dm - P dV
+        RTU_dV = runTankUllageVolume[k+1] - runTankUllageVolume[k]
+        u_f = (HT_Enthalpy_k*RTU_dm + RTU_InternalEnergy_k*runTankUllageMass[k] - runTankUllagePressure[k]*RTU_dV)/runTankUllageMass[k+1]
+        runTankUllageState.update(CoolProp.DmassUmass_INPUTS, runTankUllageMass[k+1]/runTankUllageVolume[k+1], u_f)
+    else:
+        # Ullage closed or losing gas, constant entropy expansion/compression
+        runTankUllageState.update(CoolProp.DmassSmass_INPUTS, runTankUllageMass[k+1]/runTankUllageVolume[k+1], RTU_Entropy_k)
+    runTankUllageTemperature[k+1] = runTankUllageState.T()
+    runTankUllagePressure[k+1] = runTankUllageState.p()
+
+    if headerTankUllageMassFlow[k] < 0:
+        # Header tank gaining gas backflowing from ullage, fixed volume: m2 u2 = m1 u1 + h_in dm
+        u_f = (RTU_Enthalpy_k*HT_dm + HT_InternalEnergy_k*headerTankMass[k])/headerTankMass[k+1]
+        headerTankState.update(CoolProp.DmassUmass_INPUTS, headerTankMass[k+1]/headerTankVolume, u_f)
+    else:
+        # Header tank closed or losing gas, constant entropy expansion
+        headerTankState.update(CoolProp.DmassSmass_INPUTS, headerTankMass[k+1]/headerTankVolume, HT_Entropy_k)
+    headerTankTemperature[k+1] = headerTankState.T()
+    headerTankPressure[k+1] = headerTankState.p()
 
     # Control logic for next time step
     if runTankUllagePressure[k] < bang_lowPressure:
@@ -205,7 +274,25 @@ for k in range(0,len(timespan)-1):
     else:
         bangValveStatus[k+1] = bang
 
-print("Simulation Complete") 
+print("Simulation Complete")
+
+# Put units back on for plotting
+timespan = timespan * ureg.second
+runTankUllageVolume = runTankUllageVolume * ureg.Unit("m^3")
+runTankUllageTemperature = runTankUllageTemperature * ureg.kelvin
+runTankUllagePressure = runTankUllagePressure * ureg.pascal
+runTankUllageMass = runTankUllageMass * ureg.Unit("kg")
+runTankLiquidMassFlow = runTankLiquidMassFlow * ureg.Unit("kg/s")
+headerTankVolume = headerTankVolume * ureg.Unit("m^3")
+headerTankPressure = headerTankPressure * ureg.pascal
+headerTankTemperature = headerTankTemperature * ureg.kelvin
+headerTankMass = headerTankMass * ureg.Unit("kg")
+headerTankUllageMassFlow = headerTankUllageMassFlow * ureg.Unit("kg/s")
+headerTankUllageCv = headerTankUllageCv * ureg.Unit("")
+chamberPressure = chamberPressure * ureg.pascal
+chamberMass = chamberMass * ureg.Unit("kg")
+chamberMassFlow = chamberMassFlow * ureg.Unit("kg/s")
+chamberThrust = chamberThrust * ureg.Unit("N")
 
 # Ullage Parameters
 fig, ((ax1,ax2,ax3),(ax4,ax5,ax6),(ax7,ax8,ax9),(ax10,ax11,ax12)) = plt.subplots(4,3)
